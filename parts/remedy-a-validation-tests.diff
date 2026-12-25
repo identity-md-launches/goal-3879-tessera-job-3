@@ -1,0 +1,74 @@
+diff --git a/test/support/persistence/validation-writes.mjs b/test/support/persistence/validation-writes.mjs
+index ffd454b..4e134bd 100644
+--- a/test/support/persistence/validation-writes.mjs
++++ b/test/support/persistence/validation-writes.mjs
+@@ -72,6 +72,7 @@ export function validationWrites(it, { dump, writeOne }) {
+     const after = await snapshot();
+     assert.deepEqual({ status: result.status, unchanged: isDeepStrictEqual(after, before) },
+       { status: "invalid", unchanged: true });
++    return result;
+   }
+ 
+   it("validated writes accept forward references and stored multi-hop derivation", async store => {
+@@ -137,6 +138,61 @@ export function validationWrites(it, { dump, writeOne }) {
+     await accept(store, "attempt", [pin(a.revisionId)]);
+   });
+ 
++  const models = [1, 2, 3].map(n => ({ ...minimal("model"),
++    modelId: minimal("model").modelId.slice(0, -1) + n, revisionId: base.revisionId.slice(0, -2) + "1" + n }));
++  const claim = (id, n, child, parent, more) => {
++    const record = fixture("lineage-assertion/valid/fork");
++    return { ...record, lineageAssertionId: record.lineageAssertionId.slice(0, -1) + id,
++      revisionId: base.revisionId.slice(0, -2) + "2" + n, sourceId: source.sourceId,
++      assertedAt: { ...record.assertedAt, sourceId: source.sourceId },
++      child: { kind: "model", modelId: models[child].modelId },
++      parents: [{ kind: "model", modelId: models[parent].modelId }], ...more };
++  };
++  const forward = claim(1, 1, 0, 1);
++  const reverse = claim(2, 2, 1, 0);
++  const change = evidence => {
++    const { evidenceRevisionIds, ...record } = fixture("change/valid/correction");
++    return { ...record, targetRevisionId: forward.revisionId, scope: "whole-record", sourceId: source.sourceId,
++      assertedAt: { ...record.assertedAt, sourceId: source.sourceId },
++      ...(evidence && { evidenceRevisionIds: evidence }) };
++  };
++
++  it("validated writes keep a pinned lineage claim superseded by its stored head", async store => {
++    // The head is two revisions on, so the whole predecessor chain is needed.
++    const next = claim(1, 3, 0, 2, { previousRevisionId: forward.revisionId });
++    const chain = [next, claim(1, 4, 0, 2, { previousRevisionId: next.revisionId })];
++    const proposed = [change([reverse.revisionId])];
++    keywords([source, ...models, forward, ...chain, reverse, ...proposed], []);
++    await accept(store, "seed", [source, ...models, forward]);
++    for (const [index, record] of chain.entries()) await accept(store, "revise-" + index, [record]);
++    await accept(store, "reverse", [reverse]);
++    await accept(store, "attempt", proposed);
++  });
++
++  it("validated writes keep a pinned lineage claim retired by a stored dispute", async store => {
++    const disputed = claim(1, 3, 0, 1, { previousRevisionId: forward.revisionId, status: "disputed" });
++    await accept(store, "seed", [source, ...models, forward]);
++    keywords([source, ...models, forward, reverse], ["lineage-cycle"]);
++    await reject(store, [reverse]);
++    await accept(store, "dispute", [disputed]);
++    keywords([source, ...models, forward, disputed, reverse, change()], []);
++    await accept(store, "attempt", [reverse, change()]);
++  });
++
++  it("validated writes reject a change pinned into a stored lineage cycle", async store => {
++    await accept(store, "seed", [source, ...models]);
++    // Legacy writes could leave a cycle of individually valid assertions.
++    for (const record of [forward, reverse]) {
++      await store.transact(tx => writeOne(tx, {
++        subjectId: record.lineageAssertionId, revisionId: record.revisionId, record }));
++    }
++    keywords([source, ...models, forward, reverse, change()], ["lineage-cycle"]);
++    const { error } = await reject(store, [change()]);
++    assert.deepEqual(error.details.issues.map(issue => issue.keyword), ["lineage-cycle"]);
++    await accept(store, "repair", [claim(2, 3, 1, 0, { previousRevisionId: reverse.revisionId, status: "disputed" })]);
++    await accept(store, "attempt", [change()]);
++  });
++
+   // closingEdges spends once per edge and once per popped vertex.
+   // d -> c -> b -> a has three edges and four vertices in one source.
+   const job2Steps = 7;
