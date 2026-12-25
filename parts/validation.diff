@@ -1,0 +1,254 @@
+diff --git a/src/persistence/contracts.ts b/src/persistence/contracts.ts
+index 5b2fabe66791d3ce9993d8b5db01d7eaf95b5464..f3b6b6096c5bfe3073ffdaaaaa430174831da3fb 100644
+--- a/src/persistence/contracts.ts
++++ b/src/persistence/contracts.ts
+@@ -578,7 +578,9 @@ export interface PostgresApi {
+ export interface OperationsOptions {
+   readonly store: Store;
+   readonly authorizer: Authorizer;
+-  readonly limits?: Partial<Limits>;
++  readonly limits?: Partial<Limits & { maxValidationRecords: number }>;
++  /** Per transaction attempt, for reference collection and Job 2 cycle checks together. */
++  readonly workLimit?: number;
+   readonly clock?: Clock;
+   /** Default deadline of one write, in ms (default 30000). */
+   readonly timeoutMs?: number;
+diff --git a/src/persistence/operations.ts b/src/persistence/operations.ts
+index 12dbd5883be6076cefc0a5870c639ab3e0678915..2586472142333f83175c6a3ca011b864b2450e2d 100644
+--- a/src/persistence/operations.ts
++++ b/src/persistence/operations.ts
+@@ -1,4 +1,4 @@
+-import { validateCanonicalRecord } from "../contracts/canonical/index.js";
++import { DEFAULT_WORK_LIMIT, validateCanonicalRecord } from "../contracts/canonical/index.js";
+ import {
+   EVIDENCE_REF_MAX_LENGTH, EVIDENCE_REF_PATTERN, HISTORY_EVENT_TYPE, MAX_PAGE,
+   OPERATION_ACTION, OPERATION_REF_PATTERN, OPERATION_TYPES, PersistenceError,
+@@ -8,7 +8,8 @@ import {
+   type Store, type StoreReader, type StoreTransaction, type WriteRequest,
+ } from "./contracts.js";
+ import { canonicalDigest, canonicalize } from "./jcs.js";
+-import { checkWriteRequest, resolveLimits } from "./limits.js";
++import { checkWriteRequest, resolveLimits, type PersistenceLimits } from "./limits.js";
++import { validateWriteSet } from "./validation.js";
+ 
+ export function requestDigest(actorId: ActorId, request: WriteRequest): string {
+   return canonicalDigest({ actorId, request: { ...request, evidenceRef: request.evidenceRef ?? null } });
+@@ -126,7 +127,7 @@ async function replay(reader: StoreReader, entry: LedgerEntry, digest: string):
+ 
+ async function apply(tx: StoreTransaction, request: WriteRequest,
+   identity: Pick<OperationReceipt, "actorId" | "capabilityId" | "requestDigest" | "revisions">,
+-  committedAt: string): Promise<OperationResult> {
++  committedAt: string, limits: PersistenceLimits, workLimit: number): Promise<OperationResult> {
+   const { operationRef, type, records } = request;
+   const { revisions, actorId, capabilityId } = identity;
+   const entry = await tx.operation(operationRef);
+@@ -145,6 +146,7 @@ async function apply(tx: StoreTransaction, request: WriteRequest,
+     }
+   }
+ 
++  await validateWriteSet(tx, records, limits, workLimit);
+   const counts = await tx.counts();
+   const events = { first: counts.events + 1, last: counts.events + records.length };
+   const receipt = { ...identity, operationRef, type, committedAt, events };
+@@ -206,9 +208,12 @@ async function waitForResult(work: Promise<OperationResult>, ref: string, ms: nu
+   }
+ }
+ 
+-export function createOperations({ store, authorizer, limits: overrides,
++export function createOperations({ store, authorizer, limits: overrides, workLimit = DEFAULT_WORK_LIMIT,
+   clock = () => new Date().toISOString(), timeoutMs = 30_000 }: OperationsOptions): OperationsService {
+   const limits = resolveLimits(overrides);
++  if (!Number.isSafeInteger(workLimit) || workLimit < 1) {
++    throw new RangeError("workLimit must be a positive safe integer");
++  }
+   const pending = new Map<string, string>();
+ 
+   return {
+@@ -246,7 +251,7 @@ export function createOperations({ store, authorizer, limits: overrides,
+           if (current.actorId !== actorId || current.capabilityId !== capabilityId) {
+             throw new PersistenceError("denied", "Write identity changed");
+           }
+-          return apply(tx, request, { actorId, capabilityId, revisions, requestDigest: digest }, at);
++          return apply(tx, request, { actorId, capabilityId, revisions, requestDigest: digest }, at, limits, workLimit);
+         })
+           .finally(() => pending.delete(request.operationRef));
+         return await waitForResult(work, ref, ms, signal);
+diff --git a/src/persistence/validation.ts b/src/persistence/validation.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..a3b9eff406fa7e443bb66a6eb9dc507d45840d51
+--- /dev/null
++++ b/src/persistence/validation.ts
+@@ -0,0 +1,173 @@
++import {
++  validateCanonicalRecord, validateRecordSet, type LineageEndpoint,
++} from "../contracts/canonical/index.js";
++import {
++  PersistenceError, SUBJECT_FIELDS, subjectIdOf,
++  type CanonicalRecord, type RevisionId, type StoreReader,
++} from "./contracts.js";
++import { checkRecordSize, checkValidationRecords, type PersistenceLimits } from "./limits.js";
++
++// Job 2 schemas are closed. Only these fields link records. In particular,
++// evidence URNs, acquisition keys, entry keys and free text are external.
++const subjects = new Set([
++  "sourceId", "originSourceId", "assertedBy", "verifiedBy", "modelId", "modelVersionId",
++  "artifactId", "artifactIds", "manifestId", "occurrenceId",
++]);
++const pins = new Set([
++  "previousRevisionId", "manifestRevisionId", "artifactRevisionId", "occurrenceRevisionId",
++  "targetRevisionId", "replacementRevisionId", "evidenceRevisionIds",
++]);
++
++function* references(record: CanonicalRecord) {
++  function* visit(field: string, value: unknown): Generator<{ id: string; pin: boolean }> {
++    if (Array.isArray(value)) {
++      for (const item of value) yield* visit(field, item);
++    } else if (value && typeof value === "object") {
++      for (const [key, child] of Object.entries(value)) yield* visit(key, child);
++    } else if (typeof value === "string") {
++      if (field === "modelId" && value === "unresolved") return;
++      if (subjects.has(field) || pins.has(field)) yield { id: value, pin: pins.has(field) };
++    }
++  }
++  for (const [key, value] of Object.entries(record)) {
++    if (key !== SUBJECT_FIELDS[record.recordType]) yield* visit(key, value);
++  }
++}
++
++function endpointKey(source: string, end: LineageEndpoint): string {
++  return source + "/" + (end.kind === "model" ? end.modelId : end.modelVersionId);
++}
++
++// Lineage edges live on assertions, not on their endpoint records. The port
++// has no reverse index. Scan once in bounded pages, retaining only IDs for
++// current claims in affected scopes. Proposed heads supersede stored ones.
++async function lineageIndex(reader: StoreReader, proposed: readonly CanonicalRecord[],
++  spend: (steps: number) => void): Promise<Map<string, RevisionId[]>> {
++  const index = new Map<string, RevisionId[]>();
++  const scopes = new Set<string>();
++  const replaced = new Set<string>();
++  for (const record of proposed) {
++    if (record.recordType !== "lineage-assertion") continue;
++    replaced.add(record.lineageAssertionId);
++    if (record.status !== "disputed") scopes.add(record.sourceId + "/" + record.child.kind);
++  }
++  if (!scopes.size) return index;
++  const { revisions } = await reader.counts();
++  spend(revisions);
++  for (let after = 0; after < revisions;) {
++    const page = await reader.listRevisions(after, Math.min(64, revisions - after));
++    if (!page.length) throw new PersistenceError("integrity", "Missing revision page");
++    after += page.length;
++    const candidates = page.filter(({ record: r }) => r.recordType === "lineage-assertion"
++      && !replaced.has(r.lineageAssertionId) && r.status !== "disputed" && scopes.has(r.sourceId + "/" + r.child.kind));
++    if (!candidates.length) continue;
++    const heads = await reader.heads(candidates.map(row => row.subjectId));
++    for (const { record, subjectId, revisionId } of candidates) {
++      if (record.recordType !== "lineage-assertion" || heads.get(subjectId)?.revisionId !== revisionId) continue;
++      const key = endpointKey(record.sourceId, record.child);
++      const outgoing = index.get(key) ?? [];
++      outgoing.push(revisionId);
++      index.set(key, outgoing);
++    }
++  }
++  return index;
++}
++
++export async function validateWriteSet(reader: StoreReader, proposed: readonly CanonicalRecord[],
++  limits: PersistenceLimits, workLimit: number): Promise<void> {
++  checkValidationRecords(proposed, limits);
++  let remaining = workLimit;
++  // Charge each expansion, reference (even a repeated one) and scanned row.
++  // Job 2 requires a positive remaining allowance to start validation.
++  function spend(steps: number) {
++    remaining -= steps;
++    if (remaining < 1) throw new PersistenceError("limit-exceeded", "Validation work limit exhausted",
++      { limit: "workLimit", max: workLimit, actual: workLimit + 1 });
++  }
++
++  // Keep the original records and edges intact for Job 2. Only deduplicate
++  // lookups, separately for exact revisions and current subject heads.
++  const records = [...proposed];
++  const revisions = new Set(records.map(r => r.revisionId));
++  const resolved = new Set(records.map(subjectIdOf));
++  function checkCount(count: number) {
++    if (count > limits.maxValidationRecords) {
++      throw new PersistenceError("limit-exceeded", "Too many validation records",
++        { limit: "maxValidationRecords", max: limits.maxValidationRecords, actual: count });
++    }
++  }
++  spend(records.length);
++  async function include(id: RevisionId, exactPin = false): Promise<void> {
++    if (revisions.has(id)) return;
++    checkCount(revisions.size + 1);
++    spend(1);
++    revisions.add(id);
++    const row = await reader.revision(id);
++    if (!row) {
++      // A missing pin can still name an opaque artifact subject. Include it
++      // so Job 2 can distinguish wrong-kind from dangling-reference.
++      if (exactPin && !resolved.has(id)) {
++        resolved.add(id);
++        const head = await reader.head(id);
++        if (head) await include(head.revisionId);
++      }
++      return;
++    }
++    checkRecordSize(row.record, limits);
++    if (!validateCanonicalRecord(row.record).valid) {
++      throw new PersistenceError("invalid-record", "Invalid referenced record");
++    }
++    records.push(row.record);
++  }
++
++  // Expand current lineage before any historical pins can enqueue older
++  // assertions. Deleting an index bucket only avoids repeated expansion:
++  // Job 2 still sees every parent edge, including the one closing a cycle.
++  const lineage = await lineageIndex(reader, proposed, spend);
++  for (const record of records) {
++    if (!lineage.size) break;
++    if (record.recordType !== "lineage-assertion" || record.status === "disputed") continue;
++    for (const parent of record.parents) {
++      const key = endpointKey(record.sourceId, parent);
++      const outgoing = lineage.get(key);
++      if (!outgoing) continue;
++      lineage.delete(key);
++      for (const id of outgoing) {
++        spend(1);
++        await include(id);
++      }
++    }
++  }
++
++  // An opaque artifact ID can collide with a revision in either direction.
++  const collisions = await reader.heads(proposed.map(r => r.revisionId));
++  for (const head of collisions.values()) await include(head.revisionId);
++  const artifacts = proposed.flatMap(r => r.recordType === "artifact" && r.artifactId.startsWith("urn:tessera:revision:")
++    ? [r.artifactId as RevisionId] : []);
++  if (artifacts.length) {
++    for (const id of await reader.existingRevisions(artifacts)) await include(id);
++  }
++
++  for (const record of records) {
++    for (const { id, pin } of references(record)) {
++      spend(1);
++      if (pin) {
++        await include(id as RevisionId, true);
++      } else if (!resolved.has(id)) {
++        checkCount(resolved.size + 1);
++        resolved.add(id);
++        const head = await reader.head(id);
++        if (head) await include(head.revisionId);
++        else if (id.startsWith("urn:tessera:revision:")) await include(id as RevisionId);
++      }
++    }
++  }
++
++  checkValidationRecords(records, limits);
++  const result = validateRecordSet(records, { workLimit: remaining });
++  if (!result.valid) {
++    throw new PersistenceError("invalid-record", "Invalid record set", {
++      issues: result.errors.map(({ path, keyword }) => ({ path, keyword })),
++    });
++  }
++}
