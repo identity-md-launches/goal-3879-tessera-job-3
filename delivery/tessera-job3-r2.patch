@@ -1,7 +1,8 @@
-From 849952b97c0962c9b047303c37411ef6a5fe8e3d Mon Sep 17 00:00:00 2001
+From b3e7a696d0e1731d71d5875dcbfa68f1728f1133 Mon Sep 17 00:00:00 2001
 From: IdentityMD contributor <contributor@identitymd.invalid>
-Date: Thu, 24 Dec 2026 19:36:18 -0500
-Subject: [PATCH] feat: integrate validated PostgreSQL persistence
+Date: Fri, 25 Dec 2026 01:00:00 +0000
+Subject: [PATCH] feat(persistence): validated writes, node-postgres client and
+ current limits
 
 ---
  azure-pipelines.yml                           | 209 ++++++++++++---
@@ -13,15 +14,15 @@ Subject: [PATCH] feat: integrate validated PostgreSQL persistence
  src/persistence/index.ts                      |   1 +
  src/persistence/operations.ts                 |  15 +-
  src/persistence/pg-client.ts                  |  69 +++++
- src/persistence/validation.ts                 | 173 ++++++++++++
+ src/persistence/validation.ts                 | 195 ++++++++++++++
  test/persistence-operations.test.mjs          |  16 +-
- test/pg-client.test.mjs                       | 246 ++++++++++++++++++
+ test/pg-client.test.mjs                       | 246 +++++++++++++++++
  test/pg-vendor.test.mjs                       |  38 +++
  test/postgres/concurrency.test.mjs            | 209 +++++++++++++++
  test/postgres/conformance.test.mjs            |  19 ++
- test/support/persistence/conformance.mjs      |   2 +
+ test/support/persistence/conformance.mjs      |  10 +-
  test/support/persistence/real-postgres.mjs    | 109 ++++++++
- .../support/persistence/validation-writes.mjs | 192 ++++++++++++++
+ .../support/persistence/validation-writes.mjs | 248 ++++++++++++++++++
  test/toolchain.test.mjs                       |   2 +-
  vendor/npm/manifest.json                      | 152 ++++++++++-
  vendor/npm/pg-8.23.1.tgz                      | Bin 0 -> 28809 bytes
@@ -39,7 +40,7 @@ Subject: [PATCH] feat: integrate validated PostgreSQL persistence
  vendor/npm/split2-4.2.0.tgz                   | Bin 0 -> 4668 bytes
  vendor/npm/types-pg-8.23.1.tgz                | Bin 0 -> 5484 bytes
  vendor/npm/xtend-4.0.2.tgz                    | Bin 0 -> 2529 bytes
- 35 files changed, 1655 insertions(+), 61 deletions(-)
+ 35 files changed, 1737 insertions(+), 65 deletions(-)
  create mode 100644 scripts/test-postgres.mjs
  create mode 100644 src/persistence/pg-client.ts
  create mode 100644 src/persistence/validation.ts
@@ -807,10 +808,10 @@ index 0000000000000000000000000000000000000000..1e269fd7d31eb8348951ae7edf5300b0
 +}
 diff --git a/src/persistence/validation.ts b/src/persistence/validation.ts
 new file mode 100644
-index 0000000000000000000000000000000000000000..a3b9eff406fa7e443bb66a6eb9dc507d45840d51
+index 0000000000000000000000000000000000000000..b401e2efccd5f3968f85bc5a35d3145e3871f6bb
 --- /dev/null
 +++ b/src/persistence/validation.ts
-@@ -0,0 +1,173 @@
+@@ -0,0 +1,195 @@
 +import {
 +  validateCanonicalRecord, validateRecordSet, type LineageEndpoint,
 +} from "../contracts/canonical/index.js";
@@ -853,16 +854,17 @@ index 0000000000000000000000000000000000000000..a3b9eff406fa7e443bb66a6eb9dc507d
 +
 +// Lineage edges live on assertions, not on their endpoint records. The port
 +// has no reverse index. Scan once in bounded pages, retaining only IDs for
-+// current claims in affected scopes. Proposed heads supersede stored ones.
-+async function lineageIndex(reader: StoreReader, proposed: readonly CanonicalRecord[],
++// current claims in affected scopes. Every collected assertion already comes
++// with its effective head, so the scan leaves all its revisions out.
++async function lineageIndex(reader: StoreReader, collected: readonly CanonicalRecord[], superseded: ReadonlySet<string>,
 +  spend: (steps: number) => void): Promise<Map<string, RevisionId[]>> {
 +  const index = new Map<string, RevisionId[]>();
 +  const scopes = new Set<string>();
-+  const replaced = new Set<string>();
-+  for (const record of proposed) {
++  const known = new Set<string>();
++  for (const record of collected) {
 +    if (record.recordType !== "lineage-assertion") continue;
-+    replaced.add(record.lineageAssertionId);
-+    if (record.status !== "disputed") scopes.add(record.sourceId + "/" + record.child.kind);
++    known.add(record.lineageAssertionId);
++    if (record.status !== "disputed" && !superseded.has(record.revisionId)) scopes.add(record.sourceId + "/" + record.child.kind);
 +  }
 +  if (!scopes.size) return index;
 +  const { revisions } = await reader.counts();
@@ -872,7 +874,7 @@ index 0000000000000000000000000000000000000000..a3b9eff406fa7e443bb66a6eb9dc507d
 +    if (!page.length) throw new PersistenceError("integrity", "Missing revision page");
 +    after += page.length;
 +    const candidates = page.filter(({ record: r }) => r.recordType === "lineage-assertion"
-+      && !replaced.has(r.lineageAssertionId) && r.status !== "disputed" && scopes.has(r.sourceId + "/" + r.child.kind));
++      && !known.has(r.lineageAssertionId) && r.status !== "disputed" && scopes.has(r.sourceId + "/" + r.child.kind));
 +    if (!candidates.length) continue;
 +    const heads = await reader.heads(candidates.map(row => row.subjectId));
 +    for (const { record, subjectId, revisionId } of candidates) {
@@ -931,23 +933,15 @@ index 0000000000000000000000000000000000000000..a3b9eff406fa7e443bb66a6eb9dc507d
 +      throw new PersistenceError("invalid-record", "Invalid referenced record");
 +    }
 +    records.push(row.record);
-+  }
-+
-+  // Expand current lineage before any historical pins can enqueue older
-+  // assertions. Deleting an index bucket only avoids repeated expansion:
-+  // Job 2 still sees every parent edge, including the one closing a cycle.
-+  const lineage = await lineageIndex(reader, proposed, spend);
-+  for (const record of records) {
-+    if (!lineage.size) break;
-+    if (record.recordType !== "lineage-assertion" || record.status === "disputed") continue;
-+    for (const parent of record.parents) {
-+      const key = endpointKey(record.sourceId, parent);
-+      const outgoing = lineage.get(key);
-+      if (!outgoing) continue;
-+      lineage.delete(key);
-+      for (const id of outgoing) {
++    // No record refers to a lineage assertion by subject. Job 2 would take a
++    // pinned old claim for a current one unless its head is present too. The
++    // head's predecessor pins then supply the revisions between them.
++    if (row.record.recordType === "lineage-assertion" && !resolved.has(row.subjectId)) {
++      resolved.add(row.subjectId);
++      if (exactPin) {
 +        spend(1);
-+        await include(id);
++        const head = await reader.head(row.subjectId);
++        if (head) await include(head.revisionId);
 +      }
 +    }
 +  }
@@ -961,20 +955,49 @@ index 0000000000000000000000000000000000000000..a3b9eff406fa7e443bb66a6eb9dc507d
 +    for (const id of await reader.existingRevisions(artifacts)) await include(id);
 +  }
 +
-+  for (const record of records) {
-+    for (const { id, pin } of references(record)) {
-+      spend(1);
-+      if (pin) {
-+        await include(id as RevisionId, true);
-+      } else if (!resolved.has(id)) {
-+        checkCount(resolved.size + 1);
-+        resolved.add(id);
-+        const head = await reader.head(id);
-+        if (head) await include(head.revisionId);
-+        else if (id.startsWith("urn:tessera:revision:")) await include(id as RevisionId);
++  let next = 0;
++  async function resolveReferences(): Promise<void> {
++    for (; next < records.length; next++) {
++      for (const { id, pin } of references(records[next])) {
++        spend(1);
++        if (pin) {
++          await include(id as RevisionId, true);
++        } else if (!resolved.has(id)) {
++          checkCount(resolved.size + 1);
++          resolved.add(id);
++          const head = await reader.head(id);
++          if (head) await include(head.revisionId);
++          else if (id.startsWith("urn:tessera:revision:")) await include(id as RevisionId);
++        }
 +      }
 +    }
 +  }
++
++  // Pins can reach stored lineage, so resolve them before choosing the scopes
++  // to scan. Expansion stays in those scopes and adds only current heads. Their
++  // own references lead to endpoints, sources and predecessors, never to
++  // another current claim. Deleting an index bucket only avoids repeated
++  // expansion: Job 2 still sees every parent edge, including a closing one.
++  await resolveReferences();
++  const superseded = new Set(records.flatMap(r => r.recordType === "lineage-assertion" && r.previousRevisionId
++    ? [r.previousRevisionId] : []));
++  const lineage = await lineageIndex(reader, records, superseded, spend);
++  for (const record of records) {
++    if (!lineage.size) break;
++    if (record.recordType !== "lineage-assertion" || record.status === "disputed"
++      || superseded.has(record.revisionId)) continue;
++    for (const parent of record.parents) {
++      const key = endpointKey(record.sourceId, parent);
++      const outgoing = lineage.get(key);
++      if (!outgoing) continue;
++      lineage.delete(key);
++      for (const id of outgoing) {
++        spend(1);
++        await include(id);
++      }
++    }
++  }
++  await resolveReferences();
 +
 +  checkValidationRecords(records, limits);
 +  const result = validateRecordSet(records, { workLimit: remaining });
@@ -1555,7 +1578,7 @@ index 0000000000000000000000000000000000000000..d6df663eda866eebeb0deed6c7bd8a6f
 +  },
 +});
 diff --git a/test/support/persistence/conformance.mjs b/test/support/persistence/conformance.mjs
-index fbfc148b07f120192adad858cda9d33361281ce2..94517554257d3db1ad4748b8bcffb4b238afa2ee 100644
+index fbfc148b07f120192adad858cda9d33361281ce2..77bf295e765b211e9fded1aa0764b061a35deeeb 100644
 --- a/test/support/persistence/conformance.mjs
 +++ b/test/support/persistence/conformance.mjs
 @@ -6,6 +6,7 @@
@@ -1566,6 +1589,24 @@ index fbfc148b07f120192adad858cda9d33361281ce2..94517554257d3db1ad4748b8bcffb4b2
  import { createHash } from "node:crypto";
  import { setTimeout as sleep } from "node:timers/promises";
  
+@@ -20,13 +21,13 @@ const canonical = (value) =>
+ const sha256 = (value) => createHash("sha256").update(canonical(value)).digest("hex");
+ 
+ export function revisionRow(sequence, { subjectId = `subject-${sequence}`, revisionId = `revision-${sequence}`,
+-  previousRevisionId = null, operationRef = `op-${sequence}`, extra = {} } = {}) {
+-  const record = {
++  previousRevisionId = null, operationRef = `op-${sequence}`, extra = {},
++  record = {
+     recordType: "artifact", artifactId: subjectId, revisionId,
+     ...(previousRevisionId === null ? {} : { previousRevisionId }), ...extra,
+-  };
++  } } = {}) {
+   return {
+-    sequence, recordType: "artifact", subjectId, revisionId, previousRevisionId, operationRef,
++    sequence, recordType: record.recordType, subjectId, revisionId, previousRevisionId, operationRef,
+     sha256: sha256(record), record,
+   };
+ }
 @@ -99,6 +100,7 @@ export function storeConformance(test, { name, open, reopen }) {
      }
    });
@@ -1691,10 +1732,10 @@ index 0000000000000000000000000000000000000000..14df591513d2cb5f83c451042ff66921
 +}
 diff --git a/test/support/persistence/validation-writes.mjs b/test/support/persistence/validation-writes.mjs
 new file mode 100644
-index 0000000000000000000000000000000000000000..ffd454bedfad95601395a25d38a615cbd0f788be
+index 0000000000000000000000000000000000000000..4e134bde0a52a94d29c4240a5acdcceecb8ac796
 --- /dev/null
 +++ b/test/support/persistence/validation-writes.mjs
-@@ -0,0 +1,192 @@
+@@ -0,0 +1,248 @@
 +import assert from "node:assert/strict";
 +import { readFileSync } from "node:fs";
 +import { isDeepStrictEqual } from "node:util";
@@ -1769,6 +1810,7 @@ index 0000000000000000000000000000000000000000..ffd454bedfad95601395a25d38a615cb
 +    const after = await snapshot();
 +    assert.deepEqual({ status: result.status, unchanged: isDeepStrictEqual(after, before) },
 +      { status: "invalid", unchanged: true });
++    return result;
 +  }
 +
 +  it("validated writes accept forward references and stored multi-hop derivation", async store => {
@@ -1832,6 +1874,61 @@ index 0000000000000000000000000000000000000000..ffd454bedfad95601395a25d38a615cb
 +    keywords([...seed, pin(a.revisionId)], []);
 +    await reject(store, [pin(independent.revisionId)]);
 +    await accept(store, "attempt", [pin(a.revisionId)]);
++  });
++
++  const models = [1, 2, 3].map(n => ({ ...minimal("model"),
++    modelId: minimal("model").modelId.slice(0, -1) + n, revisionId: base.revisionId.slice(0, -2) + "1" + n }));
++  const claim = (id, n, child, parent, more) => {
++    const record = fixture("lineage-assertion/valid/fork");
++    return { ...record, lineageAssertionId: record.lineageAssertionId.slice(0, -1) + id,
++      revisionId: base.revisionId.slice(0, -2) + "2" + n, sourceId: source.sourceId,
++      assertedAt: { ...record.assertedAt, sourceId: source.sourceId },
++      child: { kind: "model", modelId: models[child].modelId },
++      parents: [{ kind: "model", modelId: models[parent].modelId }], ...more };
++  };
++  const forward = claim(1, 1, 0, 1);
++  const reverse = claim(2, 2, 1, 0);
++  const change = evidence => {
++    const { evidenceRevisionIds, ...record } = fixture("change/valid/correction");
++    return { ...record, targetRevisionId: forward.revisionId, scope: "whole-record", sourceId: source.sourceId,
++      assertedAt: { ...record.assertedAt, sourceId: source.sourceId },
++      ...(evidence && { evidenceRevisionIds: evidence }) };
++  };
++
++  it("validated writes keep a pinned lineage claim superseded by its stored head", async store => {
++    // The head is two revisions on, so the whole predecessor chain is needed.
++    const next = claim(1, 3, 0, 2, { previousRevisionId: forward.revisionId });
++    const chain = [next, claim(1, 4, 0, 2, { previousRevisionId: next.revisionId })];
++    const proposed = [change([reverse.revisionId])];
++    keywords([source, ...models, forward, ...chain, reverse, ...proposed], []);
++    await accept(store, "seed", [source, ...models, forward]);
++    for (const [index, record] of chain.entries()) await accept(store, "revise-" + index, [record]);
++    await accept(store, "reverse", [reverse]);
++    await accept(store, "attempt", proposed);
++  });
++
++  it("validated writes keep a pinned lineage claim retired by a stored dispute", async store => {
++    const disputed = claim(1, 3, 0, 1, { previousRevisionId: forward.revisionId, status: "disputed" });
++    await accept(store, "seed", [source, ...models, forward]);
++    keywords([source, ...models, forward, reverse], ["lineage-cycle"]);
++    await reject(store, [reverse]);
++    await accept(store, "dispute", [disputed]);
++    keywords([source, ...models, forward, disputed, reverse, change()], []);
++    await accept(store, "attempt", [reverse, change()]);
++  });
++
++  it("validated writes reject a change pinned into a stored lineage cycle", async store => {
++    await accept(store, "seed", [source, ...models]);
++    // Legacy writes could leave a cycle of individually valid assertions.
++    for (const record of [forward, reverse]) {
++      await store.transact(tx => writeOne(tx, {
++        subjectId: record.lineageAssertionId, revisionId: record.revisionId, record }));
++    }
++    keywords([source, ...models, forward, reverse, change()], ["lineage-cycle"]);
++    const { error } = await reject(store, [change()]);
++    assert.deepEqual(error.details.issues.map(issue => issue.keyword), ["lineage-cycle"]);
++    await accept(store, "repair", [claim(2, 3, 1, 0, { previousRevisionId: reverse.revisionId, status: "disputed" })]);
++    await accept(store, "attempt", [change()]);
 +  });
 +
 +  // closingEdges spends once per edge and once per popped vertex.
@@ -4733,5 +4830,5 @@ literal 0
 HcmV?d00001
 
 -- 
-2.49.0
+2.34.1
 
